@@ -112,6 +112,9 @@ class BridgeLive:
         self.bot_goodbye_count = 0
         self.clear_buf_requested = False
         self._stop = asyncio.Event()
+        self._session_stop = asyncio.Event()  # joriy session uchun (reconnect-da reset)
+        self._resume_handle: str | None = None
+        self._reconnect_requested = False
 
     def _build_config(self) -> types.LiveConnectConfig:
         cfg_kwargs: dict = {
@@ -129,6 +132,8 @@ class BridgeLive:
                     silence_duration_ms=800,
                 ),
             ),
+            # Session resumption — go_away kelganda yangi session-ga handle bilan ulanamiz.
+            "session_resumption": types.SessionResumptionConfig(handle=self._resume_handle),
         }
         if self.mode == "full":
             cfg_kwargs["speech_config"] = types.SpeechConfig(
@@ -142,51 +147,78 @@ class BridgeLive:
         self.loop = asyncio.get_event_loop()
         client = genai.Client(api_key=GEMINI_KEY, http_options={"api_version": "v1beta"})
         log.info(f"[{self.call_id}] BridgeLive (mode={self.mode}, model={self.model})")
-        async with client.aio.live.connect(model=self.model, config=self._build_config()) as session:
-            self.session = session
-            log.info(f"[{self.call_id}] Gemini Live ulandi")
 
-            # Greeting: hybrid mode'da Yandex TTS bilan oldindan ovoz, full mode'da
-            # send_client_content + turn_complete bilan model'ni boshlash buyrug'i.
-            if self.mode == "hybrid":
-                # Hybrid: Yandex TTS-dan greeting (model audio in kelishini kutadi user'dan)
-                greeting = (self.student_context.get("greeting") or "Assalomu alaykum!").strip()
-                await self.tts_text_queue.put(normalize_for_tts(greeting))
-            else:
-                # Full audio: text bilan Gemini'ni boshlatamiz (turn_complete majburiy)
+        # Long-lived sip_watch va rtp_out — session reconnect bo'lsa ham ishlaydi.
+        long_tasks = [
+            asyncio.create_task(self._rtp_out(),    name="live_rtp_out"),
+            asyncio.create_task(self._sip_watch(),  name="live_sip_watch"),
+        ]
+        if self.mode == "hybrid":
+            long_tasks.append(asyncio.create_task(self._tts_worker(), name="live_tts_worker"))
+
+        first_session = True
+        try:
+            while not self._stop.is_set():
+                self._session_stop = asyncio.Event()
+                self._reconnect_requested = False
                 try:
-                    await session.send_client_content(
-                        turns=types.Content(
-                            parts=[types.Part(text="Foydalanuvchi bilan salomlashing va suhbatni boshlang.")],
-                            role="user",
-                        ),
-                        turn_complete=True,
-                    )
-                except Exception as e:
-                    log.warning(f"[{self.call_id}] Greeting trigger xato: {e}")
+                    async with client.aio.live.connect(model=self.model, config=self._build_config()) as session:
+                        self.session = session
+                        log.info(
+                            f"[{self.call_id}] Gemini Live ulandi"
+                            + (f" (resume={self._resume_handle[:12]}…)" if self._resume_handle else "")
+                        )
 
-            tasks = [
-                asyncio.create_task(self._rtp_in(),     name="live_rtp_in"),
-                asyncio.create_task(self._gemini_out(), name="live_gemini_out"),
-                asyncio.create_task(self._rtp_out(),    name="live_rtp_out"),
-                asyncio.create_task(self._sip_watch(),  name="live_sip_watch"),
-            ]
-            if self.mode == "hybrid":
-                tasks.append(asyncio.create_task(self._tts_worker(), name="live_tts_worker"))
+                        # Greeting faqat birinchi session-da (resume bo'lsa kontekst saqlangan).
+                        if first_session:
+                            if self.mode == "hybrid":
+                                greeting = (self.student_context.get("greeting") or "Assalomu alaykum!").strip()
+                                await self.tts_text_queue.put(normalize_for_tts(greeting))
+                            else:
+                                try:
+                                    await session.send_client_content(
+                                        turns=types.Content(
+                                            parts=[types.Part(text="Foydalanuvchi bilan salomlashing va suhbatni boshlang.")],
+                                            role="user",
+                                        ),
+                                        turn_complete=True,
+                                    )
+                                except Exception as e:
+                                    log.warning(f"[{self.call_id}] Greeting trigger xato: {e}")
+                            first_session = False
 
-            try:
-                await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            finally:
-                for t in tasks:
-                    t.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
+                        sess_tasks = [
+                            asyncio.create_task(self._rtp_in(),     name="live_rtp_in"),
+                            asyncio.create_task(self._gemini_out(), name="live_gemini_out"),
+                        ]
+                        try:
+                            await asyncio.wait(sess_tasks, return_when=asyncio.FIRST_COMPLETED)
+                        finally:
+                            for t in sess_tasks:
+                                t.cancel()
+                            await asyncio.gather(*sess_tasks, return_exceptions=True)
+                except Exception:
+                    log.exception(f"[{self.call_id}] Live session xato — reconnect")
+
+                if self._stop.is_set():
+                    break
+                if self._reconnect_requested:
+                    log.info(f"[{self.call_id}] Reconnecting Live session…")
+                    await asyncio.sleep(0.2)
+                    continue
+                # session normal tugadi (sip yoqlandi yoki shunga oxshash)
+                break
+        finally:
+            for t in long_tasks:
+                t.cancel()
+            await asyncio.gather(*long_tasks, return_exceptions=True)
 
     # ─── rtp_in: telefon → Gemini (16kHz) ────────────────────
     async def _rtp_in(self) -> None:
         # Live API o'zining VAD bor — NoiseGate ishlatmaymiz (xom audio yuboramiz).
         loop = self.loop
         n = 0
-        while not self._stop.is_set():
+        while not self._stop.is_set() and not self._session_stop.is_set():
             pt, payload = await loop.run_in_executor(None, self.sip.rtp.recv)
             if not payload or pt < 0:
                 await asyncio.sleep(0.005)
@@ -205,8 +237,9 @@ class BridgeLive:
                     audio=types.Blob(data=pcm16, mime_type="audio/pcm;rate=16000"),
                 )
             except Exception:
-                log.exception(f"[{self.call_id}] Live audio send xato")
-                self._stop.set()
+                log.exception(f"[{self.call_id}] Live audio send xato — reconnect")
+                self._reconnect_requested = True
+                self._session_stop.set()
                 return
 
     # ─── gemini_out: transcript/audio → TTS yoki RTP ─────────
@@ -216,16 +249,24 @@ class BridgeLive:
         n_resp = 0
         try:
             async for response in self.session.receive():
-                if self._stop.is_set():
+                if self._stop.is_set() or self._session_stop.is_set():
                     return
                 n_resp += 1
 
                 # Server signals
-                if getattr(response, "go_away", None):
-                    log.info(f"[{self.call_id}] Live go_away — session tugaydi")
-                    self._stop.set()
+                ga = getattr(response, "go_away", None)
+                if ga:
+                    ttl = getattr(ga, "time_left", None)
+                    log.info(f"[{self.call_id}] Live go_away (ttl={ttl}) → reconnect")
+                    self._reconnect_requested = True
+                    self._session_stop.set()
                     return
-                if getattr(response, "session_resumption_update", None):
+                sru = getattr(response, "session_resumption_update", None)
+                if sru:
+                    new_handle = getattr(sru, "new_handle", None)
+                    resumable = getattr(sru, "resumable", False)
+                    if new_handle and resumable:
+                        self._resume_handle = new_handle
                     continue
                 if getattr(response, "setup_complete", None):
                     log.info(f"[{self.call_id}] Live setup_complete")
@@ -277,10 +318,15 @@ class BridgeLive:
                         await self._emit_sentence(tail, is_tail=True)
                     await self._handle_tool_call(response.tool_call)
         except Exception:
-            log.exception(f"[{self.call_id}] Live recv xato")
-            self._stop.set()
+            log.exception(f"[{self.call_id}] Live recv xato — reconnect")
+            self._reconnect_requested = True
+            self._session_stop.set()
             return
-        log.info(f"[{self.call_id}] _gemini_out tugadi (n_resp={n_resp})")
+        log.info(f"[{self.call_id}] _gemini_out tugadi (n_resp={n_resp}) — reconnect")
+        # receive iterator yopildi (session tugadi) — reconnect qilamiz, agar SIP hali tirik bo'lsa.
+        if not self._stop.is_set():
+            self._reconnect_requested = True
+            self._session_stop.set()
 
     async def _emit_sentence(self, text: str, is_tail: bool = False) -> None:
         if _TOOL_NARRATION_RE.search(text):
