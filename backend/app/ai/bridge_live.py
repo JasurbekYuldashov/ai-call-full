@@ -30,6 +30,9 @@ RTP_OUT_QUEUE_MAX  = 200
 TTS_TEXT_QUEUE_MAX = 16
 FRAME_INTERVAL     = 0.020
 
+# Mikrofon signali past kelganda gain (audioop.mul). 1.0 = no boost.
+LIVE_INPUT_GAIN = float(os.environ.get('LIVE_INPUT_GAIN', '6.0'))
+
 _SENT_RE  = re.compile(r'[^.!?…\n]*[.!?…\n]+')
 _MIN_SENT = 8
 
@@ -117,6 +120,8 @@ class BridgeLive:
         self._reconnect_requested = False
 
     def _build_config(self) -> types.LiveConnectConfig:
+        # Asl bridge.py konfiguratsiyasi — minimal, default VAD. Hech qanday
+        # qo'shimcha realtime_input_config qo'shmaymiz (server-VAD o'zi to'g'ri).
         cfg_kwargs: dict = {
             "response_modalities": ["AUDIO"],
             "system_instruction": types.Content(
@@ -124,14 +129,6 @@ class BridgeLive:
             ),
             "output_audio_transcription": types.AudioTranscriptionConfig(),
             "tools": [END_CALL_TOOL],
-            # VAD: server avtomatik turn detect qiladi (cookbook default).
-            # Sukunat tugaganda turn_complete o'zi keladi.
-            "realtime_input_config": types.RealtimeInputConfig(
-                automatic_activity_detection=types.AutomaticActivityDetection(
-                    disabled=False,
-                    silence_duration_ms=800,
-                ),
-            ),
             # Session resumption — go_away kelganda yangi session-ga handle bilan ulanamiz.
             "session_resumption": types.SessionResumptionConfig(handle=self._resume_handle),
         }
@@ -150,8 +147,9 @@ class BridgeLive:
 
         # Long-lived sip_watch va rtp_out — session reconnect bo'lsa ham ishlaydi.
         long_tasks = [
-            asyncio.create_task(self._rtp_out(),    name="live_rtp_out"),
-            asyncio.create_task(self._sip_watch(),  name="live_sip_watch"),
+            asyncio.create_task(self._rtp_out(),        name="live_rtp_out"),
+            asyncio.create_task(self._sip_watch(),      name="live_sip_watch"),
+            asyncio.create_task(self._ai_end_watcher(), name="live_ai_end"),
         ]
         if self.mode == "hybrid":
             long_tasks.append(asyncio.create_task(self._tts_worker(), name="live_tts_worker"))
@@ -170,21 +168,18 @@ class BridgeLive:
                         )
 
                         # Greeting faqat birinchi session-da (resume bo'lsa kontekst saqlangan).
+                        # Asl bridge.py pattern: hybrid'da Yandex cached greeting darhol RTP-ga
+                        # (0ms TTFB), keyin ikkala mode'da ham send_realtime_input(text='Boshlang')
+                        # bilan Gemini-ni javob berishga undaymiz.
                         if first_session:
                             if self.mode == "hybrid":
                                 greeting = (self.student_context.get("greeting") or "Assalomu alaykum!").strip()
                                 await self.tts_text_queue.put(normalize_for_tts(greeting))
-                            else:
-                                try:
-                                    await session.send_client_content(
-                                        turns=types.Content(
-                                            parts=[types.Part(text="Foydalanuvchi bilan salomlashing va suhbatni boshlang.")],
-                                            role="user",
-                                        ),
-                                        turn_complete=True,
-                                    )
-                                except Exception as e:
-                                    log.warning(f"[{self.call_id}] Greeting trigger xato: {e}")
+                            try:
+                                await session.send_realtime_input(text="Boshlang")
+                                log.info(f"[{self.call_id}] Greeting trigger yuborildi")
+                            except Exception as e:
+                                log.warning(f"[{self.call_id}] Greeting trigger xato: {e}")
                             first_session = False
 
                         sess_tasks = [
@@ -215,9 +210,12 @@ class BridgeLive:
 
     # ─── rtp_in: telefon → Gemini (16kHz) ────────────────────
     async def _rtp_in(self) -> None:
-        # Live API o'zining VAD bor — NoiseGate ishlatmaymiz (xom audio yuboramiz).
+        # Asl bridge.py pattern: NoiseGate atrof shovqinni kesadi (silence yuboradi),
+        # Gemini Live VAD aniq detect qiladi. NoiseGate-siz shovqin Live-ni chalg'itadi.
         loop = self.loop
         n = 0
+        n_gated = 0
+        gate = NoiseGate()
         while not self._stop.is_set() and not self._session_stop.is_set():
             pt, payload = await loop.run_in_executor(None, self.sip.rtp.recv)
             if not payload or pt < 0:
@@ -226,12 +224,24 @@ class BridgeLive:
             pcm8 = decode_g711(payload, pt)
             if pcm8 is None:
                 continue
-            pcm16 = await loop.run_in_executor(None, upsample_8k_to_16k, pcm8)
             n += 1
+            # Mikrofon signali past kelsa, audioop.mul bilan kuchaytiramiz (clip-safe).
+            if LIVE_INPUT_GAIN != 1.0:
+                try:
+                    pcm8 = audioop.mul(pcm8, 2, LIVE_INPUT_GAIN)
+                except audioop.error:
+                    pass
+            # Raw RMS (gain qo'shilgan, NoiseGate-dan oldin)
             if n == 1 or n % 200 == 0:
                 import numpy as np
-                rms = float(np.sqrt(np.mean(np.frombuffer(pcm8, dtype=np.int16).astype(np.float32) ** 2)))
-                log.info(f"[{self.call_id}] rtp_in #{n} rms={rms:.0f}")
+                raw_rms = float(np.sqrt(np.mean(np.frombuffer(pcm8, dtype=np.int16).astype(np.float32) ** 2)))
+            gated = gate.process(pcm8)
+            if gated is not pcm8:
+                n_gated += 1
+            pcm8 = gated
+            pcm16 = await loop.run_in_executor(None, upsample_8k_to_16k, pcm8)
+            if n == 1 or n % 200 == 0:
+                log.info(f"[{self.call_id}] rtp_in #{n} rms={raw_rms:.0f} (gain={LIVE_INPUT_GAIN}x) gated={n_gated}/{n}")
             try:
                 await self.session.send_realtime_input(
                     audio=types.Blob(data=pcm16, mime_type="audio/pcm;rate=16000"),
@@ -248,6 +258,9 @@ class BridgeLive:
         buf = ""
         n_resp = 0
         try:
+          # MUHIM: session.receive() har turn-dan keyin async iter tugaydi.
+          # Asl bridge.py pattern: outer while True bilan keyingi turn-ni kutish.
+          while not self._stop.is_set() and not self._session_stop.is_set():
             async for response in self.session.receive():
                 if self._stop.is_set() or self._session_stop.is_set():
                     return
@@ -322,11 +335,7 @@ class BridgeLive:
             self._reconnect_requested = True
             self._session_stop.set()
             return
-        log.info(f"[{self.call_id}] _gemini_out tugadi (n_resp={n_resp}) — reconnect")
-        # receive iterator yopildi (session tugadi) — reconnect qilamiz, agar SIP hali tirik bo'lsa.
-        if not self._stop.is_set():
-            self._reconnect_requested = True
-            self._session_stop.set()
+        log.info(f"[{self.call_id}] _gemini_out tugadi (n_resp={n_resp})")
 
     async def _emit_sentence(self, text: str, is_tail: bool = False) -> None:
         if _TOOL_NARRATION_RE.search(text):
@@ -372,6 +381,21 @@ class BridgeLive:
         self.clear_buf_requested = True
 
     # ─── tts_worker: text → Yandex stream → ulaw → rtp_out ────
+    # ─── ai_end_watcher: end_call → drain → stop ──────────────
+    async def _ai_end_watcher(self) -> None:
+        await self.ai_end_requested.wait()
+        log.info(f"[{self.call_id}] AI end_call — drain (tts_q={self.tts_text_queue.qsize()}, rtp_q={self.rtp_out.qsize()})")
+        deadline = self.loop.time() + END_CALL_DRAIN_MAX
+        while self.loop.time() < deadline:
+            if self.tts_text_queue.empty() and self.rtp_out.qsize() <= 1:
+                break
+            await asyncio.sleep(0.2)
+        # Tail audio: oxirgi frame-lar telefonga yetib borishi uchun kichik pauza
+        await asyncio.sleep(0.6)
+        log.info(f"[{self.call_id}] AI yakunladi → BYE")
+        self._stop.set()
+        self._session_stop.set()
+
     async def _tts_worker(self) -> None:
         while not self._stop.is_set():
             text = await self.tts_text_queue.get()
@@ -439,17 +463,78 @@ class BridgeLive:
             if sleep_s > 0:
                 await asyncio.sleep(sleep_s)
 
-    # ─── sip_watch: BYE detect ────────────────────────────────
+    # ─── sip_watch: signaling + 25s session refresh (re-INVITE) ─
     async def _sip_watch(self) -> None:
         loop = self.loop
+        agent = self.sip
+        last_refresh = loop.time()
+        pending_cseq: int | None = None
+
         while not self._stop.is_set():
-            msg = await loop.run_in_executor(None, self.sip.recv_one, 0.5)
+            # Session refresh — PBX 30+sek jim bo'lsa call uziladi
+            if pending_cseq is None and (loop.time() - last_refresh) >= REFRESH_INTERVAL:
+                try:
+                    agent.send_reinvite()
+                    pending_cseq = agent.cseq
+                except Exception as e:
+                    log.warning(f"[{self.call_id}] re-INVITE yuborishda xato: {e}")
+                    last_refresh = loop.time()
+
+            msg = await loop.run_in_executor(None, agent.recv_one, 2.0)
             if not msg:
                 continue
+
             start = msg.get("start", "")
-            if "BYE" in start:
+            cseq_h = msg["headers"].get("cseq", "")
+
+            if start.startswith("BYE"):
                 log.info(f"[{self.call_id}] BYE — Live qongiroq tugadi")
-                self.sip.respond_200(msg)
+                agent.respond_200(msg, with_sdp=False)
                 self._stop.set()
                 self.ai_end_requested.set()
                 return
+            if start.startswith("INVITE"):
+                log.info(f"[{self.call_id}] re-INVITE (PBX) — 200 OK")
+                agent.respond_200(msg, with_sdp=True)
+                continue
+            if start.startswith("OPTIONS"):
+                agent.respond_200(msg, with_sdp=False)
+                continue
+
+            if not (start.startswith("SIP/2.0") and "INVITE" in cseq_h):
+                continue
+            try:
+                msg_cseq = int(cseq_h.split()[0])
+            except (ValueError, IndexError):
+                continue
+
+            code = start.split()[1] if len(start.split()) > 1 else ""
+            is_pending = pending_cseq is not None and msg_cseq == pending_cseq
+
+            if code in ("100", "180", "183"):
+                continue
+            if code == "200":
+                if is_pending:
+                    agent.invite_resp = msg
+                    agent.ack()
+                    last_refresh = loop.time()
+                    pending_cseq = None
+                    log.info(f"[{self.call_id}] Session refresh OK")
+                else:
+                    agent.ack(cseq_n=msg_cseq)
+                continue
+            if code == "407" and is_pending:
+                agent.ack_error(msg)
+                auth = agent._build_auth(
+                    msg["headers"].get("proxy-authenticate", ""),
+                    "INVITE", f"sip:{agent.target}@{agent.trunk.host}",
+                )
+                agent.send_reinvite(proxy_auth=auth)
+                pending_cseq = agent.cseq
+                log.info(f"[{self.call_id}] Session refresh 407 → auth bilan qayta")
+                continue
+            if is_pending:
+                agent.ack_error(msg)
+                log.warning(f"[{self.call_id}] Session refresh xato: {start.strip()}")
+                pending_cseq = None
+                last_refresh = loop.time()

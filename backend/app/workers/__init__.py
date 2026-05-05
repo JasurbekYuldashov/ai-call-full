@@ -19,6 +19,9 @@ async def startup(ctx: dict) -> None:
     logging.getLogger("ai.runner").setLevel(logging.INFO)
     # SQLAlchemy spamni kamaytiramiz
     logging.getLogger("sqlalchemy.engine").setLevel(logging.WARNING)
+    # Live API audio frame DEBUG spam (50fps) — o'chiramiz
+    for noisy in ("websockets", "websockets.client", "websockets.server"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
 async def shutdown(ctx: dict) -> None:

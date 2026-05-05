@@ -23,6 +23,7 @@ def configure_logging() -> None:
         "httpcore", "httpx", "urllib3", "google_genai",
         "sqlalchemy.engine", "sqlalchemy.engine.Engine",
         "sqlalchemy.pool", "asyncio",
+        "websockets", "websockets.client", "websockets.server",
     ):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
