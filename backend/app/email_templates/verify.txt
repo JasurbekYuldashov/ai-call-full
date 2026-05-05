@@ -1,0 +1,11 @@
+Salom {{ full_name or 'foydalanuvchi' }}!
+
+{{ org_name }} hisobingizni tasdiqlash uchun quyidagi havolaga oting:
+
+{{ verify_url }}
+
+Havola 24 soat amal qiladi.
+
+Agar bu siz emas bolsangiz, ushbu xatni e'tiborsiz qoldiring.
+
+— AI Call jamoasi

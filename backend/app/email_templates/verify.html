@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html>
+<body style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;padding:24px;color:#1f2937">
+  <h2 style="color:#111827">Salom {{ full_name or 'foydalanuvchi' }}!</h2>
+  <p><strong>{{ org_name }}</strong> hisobingizni tasdiqlash uchun quyidagi tugmani bosing:</p>
+  <p>
+    <a href="{{ verify_url }}"
+       style="display:inline-block;padding:12px 24px;background:#2563eb;color:#fff;text-decoration:none;border-radius:6px">
+      Email tasdiqlash
+    </a>
+  </p>
+  <p style="color:#6b7280;font-size:13px">Yoki shu havolani brauzerga koching: <br>{{ verify_url }}</p>
+  <p style="color:#6b7280;font-size:13px">Havola 24 soat amal qiladi.</p>
+  <hr style="border:0;border-top:1px solid #e5e7eb;margin:24px 0">
+  <p style="color:#9ca3af;font-size:12px">— AI Call jamoasi</p>
+</body>
+</html>

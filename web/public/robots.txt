@@ -1,0 +1,10 @@
+User-agent: *
+Allow: /
+
+Disallow: /app/
+Disallow: /admin/
+Disallow: /onboarding
+Disallow: /verify
+Disallow: /reset
+
+Sitemap: https://aicall.example/sitemap.xml

@@ -1,0 +1,9 @@
+Salom!
+
+Parolingizni tiklash uchun quyidagi havolaga oting:
+
+{{ reset_url }}
+
+Havola 1 soat amal qiladi. Agar siz sorov yubormagan bolsangiz, ushbu xatni e'tiborsiz qoldiring.
+
+— AI Call jamoasi

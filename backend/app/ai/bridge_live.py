@@ -1,0 +1,409 @@
+"""Gemini Live bridge — STT+LLM birlashtirilgan (websocket realtime).
+
+Eski bridge.py asosida — `models/gemini-3.1-flash-live-preview` faqat AUDIO modality
+qabul qiladi. Hybrid-da audio chiqishi e'tiborsiz, output_audio_transcription text
+Yandex TTS-ga uzatiladi (mukammal o'zbek talaffuz). Full-da Gemini ovozi to'g'ridan
+RTP-ga (24kHz → 8kHz μ-law).
+"""
+import asyncio
+import audioop
+import logging
+import os
+import re
+
+from google import genai
+from google.genai import types
+
+from .audio import FRAME_BYTES, NoiseGate, decode_g711, upsample_8k_to_16k
+from .phonetics import normalize_for_tts
+from .sip import SIPAgent
+from .tts import stream_pcm_8k
+
+log = logging.getLogger('sip')
+
+GEMINI_KEY = os.environ.get('GEMINI_API_KEY', '')
+GEMINI_LIVE_MODEL = os.environ.get('GEMINI_LIVE_MODEL', 'models/gemini-3.1-flash-live-preview')
+
+REFRESH_INTERVAL   = 25.0
+END_CALL_DRAIN_MAX = 30.0
+RTP_OUT_QUEUE_MAX  = 200
+TTS_TEXT_QUEUE_MAX = 16
+FRAME_INTERVAL     = 0.020
+
+_SENT_RE  = re.compile(r'[^.!?…\n]*[.!?…\n]+')
+_MIN_SENT = 8
+
+_TOOL_NARRATION_RE = re.compile(
+    r"(?i)(\bend[_ ]?call\b|\btool[_ ]?call\b|\bfunction[_ ]?call\b"
+    r"|yakunlash\s+logic|qo['`']ng['`']iroqni\s+yakunlash"
+    r"|\bsabab:|\breason:|\blogic:)"
+)
+
+_GOODBYE_RE = re.compile(
+    r"(?i)(\bxayr\b|ko['`']rishguncha|yaxshi\s+qoli[mnk]"
+    r"|sog['`']?\s*bo['`']ling|salomat\s+bo['`']|hozircha\s+xayr|omon\s+bo['`'])"
+)
+
+END_CALL_TOOL = types.Tool(function_declarations=[types.FunctionDeclaration(
+    name='end_call',
+    description=(
+        "Qongiroqni yakunlash. JIM holda chaqiring (parametr nomini ovoz qilmang). "
+        "Xayrlash gapingizdan keyin darhol shu funksiyani chaqiring."
+    ),
+    parameters={
+        'type': 'OBJECT',
+        'properties': {
+            'reason': {'type': 'STRING', 'description': "Yakunlash sababi"},
+        },
+        'required': ['reason'],
+    },
+)])
+
+
+def _split_sentences(buf: str) -> tuple[list[str], str]:
+    out: list[str] = []
+    pos = 0
+    for m in _SENT_RE.finditer(buf):
+        chunk = buf[pos:m.end()].strip()
+        if len(chunk) >= _MIN_SENT:
+            out.append(chunk)
+            pos = m.end()
+    return out, buf[pos:]
+
+
+def _pcm24k_to_8k(pcm24k: bytes) -> bytes:
+    """24kHz PCM 16-bit → 8kHz PCM 16-bit (audioop.ratecv)."""
+    if not pcm24k:
+        return b''
+    out, _ = audioop.ratecv(pcm24k, 2, 1, 24000, 8000, None)
+    return out
+
+
+class BridgeLive:
+    """Gemini Live bridge: hybrid (text+Yandex TTS) yoki full (audio)."""
+
+    def __init__(
+        self,
+        sip: SIPAgent,
+        *,
+        mode: str = "hybrid",  # "hybrid" | "full"
+        student_context: dict | None = None,
+        call_id: str = "",
+        system_prompt: str | None = None,
+        live_model: str | None = None,
+        live_voice: str | None = None,
+    ):
+        if not GEMINI_KEY:
+            raise RuntimeError("GEMINI_API_KEY .env da yoq")
+        self.sip = sip
+        self.mode = mode
+        self.call_id = call_id or sip.call_id
+        self.system_prompt = system_prompt or "Sen ozbek tilida tabiiy gaplashuvchi yordamchisan."
+        self.model = live_model or GEMINI_LIVE_MODEL
+        self.voice = live_voice or "Zephyr"
+        self.student_context = student_context or {}
+
+        self.rtp_out: asyncio.Queue[bytes] = asyncio.Queue(maxsize=RTP_OUT_QUEUE_MAX)
+        self.tts_text_queue: asyncio.Queue[str] = asyncio.Queue(maxsize=TTS_TEXT_QUEUE_MAX)
+        self.ai_end_requested = asyncio.Event()
+        self.session = None
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.tts_gen = 0
+        self.bot_goodbye_count = 0
+        self.clear_buf_requested = False
+        self._stop = asyncio.Event()
+
+    def _build_config(self) -> types.LiveConnectConfig:
+        cfg_kwargs: dict = {
+            "response_modalities": ["AUDIO"],
+            "system_instruction": types.Content(
+                parts=[types.Part(text=self.system_prompt)], role="user",
+            ),
+            "output_audio_transcription": types.AudioTranscriptionConfig(),
+            "tools": [END_CALL_TOOL],
+            # VAD: server avtomatik turn detect qiladi (cookbook default).
+            # Sukunat tugaganda turn_complete o'zi keladi.
+            "realtime_input_config": types.RealtimeInputConfig(
+                automatic_activity_detection=types.AutomaticActivityDetection(
+                    disabled=False,
+                    silence_duration_ms=800,
+                ),
+            ),
+        }
+        if self.mode == "full":
+            cfg_kwargs["speech_config"] = types.SpeechConfig(
+                voice_config=types.VoiceConfig(
+                    prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=self.voice),
+                ),
+            )
+        return types.LiveConnectConfig(**cfg_kwargs)
+
+    async def run(self) -> None:
+        self.loop = asyncio.get_event_loop()
+        client = genai.Client(api_key=GEMINI_KEY, http_options={"api_version": "v1beta"})
+        log.info(f"[{self.call_id}] BridgeLive (mode={self.mode}, model={self.model})")
+        async with client.aio.live.connect(model=self.model, config=self._build_config()) as session:
+            self.session = session
+            log.info(f"[{self.call_id}] Gemini Live ulandi")
+
+            # Greeting: hybrid mode'da Yandex TTS bilan oldindan ovoz, full mode'da
+            # send_client_content + turn_complete bilan model'ni boshlash buyrug'i.
+            if self.mode == "hybrid":
+                # Hybrid: Yandex TTS-dan greeting (model audio in kelishini kutadi user'dan)
+                greeting = (self.student_context.get("greeting") or "Assalomu alaykum!").strip()
+                await self.tts_text_queue.put(normalize_for_tts(greeting))
+            else:
+                # Full audio: text bilan Gemini'ni boshlatamiz (turn_complete majburiy)
+                try:
+                    await session.send_client_content(
+                        turns=types.Content(
+                            parts=[types.Part(text="Foydalanuvchi bilan salomlashing va suhbatni boshlang.")],
+                            role="user",
+                        ),
+                        turn_complete=True,
+                    )
+                except Exception as e:
+                    log.warning(f"[{self.call_id}] Greeting trigger xato: {e}")
+
+            tasks = [
+                asyncio.create_task(self._rtp_in(),     name="live_rtp_in"),
+                asyncio.create_task(self._gemini_out(), name="live_gemini_out"),
+                asyncio.create_task(self._rtp_out(),    name="live_rtp_out"),
+                asyncio.create_task(self._sip_watch(),  name="live_sip_watch"),
+            ]
+            if self.mode == "hybrid":
+                tasks.append(asyncio.create_task(self._tts_worker(), name="live_tts_worker"))
+
+            try:
+                await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for t in tasks:
+                    t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+    # ─── rtp_in: telefon → Gemini (16kHz) ────────────────────
+    async def _rtp_in(self) -> None:
+        # Live API o'zining VAD bor — NoiseGate ishlatmaymiz (xom audio yuboramiz).
+        loop = self.loop
+        n = 0
+        while not self._stop.is_set():
+            pt, payload = await loop.run_in_executor(None, self.sip.rtp.recv)
+            if not payload or pt < 0:
+                await asyncio.sleep(0.005)
+                continue
+            pcm8 = decode_g711(payload, pt)
+            if pcm8 is None:
+                continue
+            pcm16 = await loop.run_in_executor(None, upsample_8k_to_16k, pcm8)
+            n += 1
+            if n == 1 or n % 200 == 0:
+                import numpy as np
+                rms = float(np.sqrt(np.mean(np.frombuffer(pcm8, dtype=np.int16).astype(np.float32) ** 2)))
+                log.info(f"[{self.call_id}] rtp_in #{n} rms={rms:.0f}")
+            try:
+                await self.session.send_realtime_input(
+                    audio=types.Blob(data=pcm16, mime_type="audio/pcm;rate=16000"),
+                )
+            except Exception:
+                log.exception(f"[{self.call_id}] Live audio send xato")
+                self._stop.set()
+                return
+
+    # ─── gemini_out: transcript/audio → TTS yoki RTP ─────────
+    async def _gemini_out(self) -> None:
+        log.info(f"[{self.call_id}] _gemini_out boshlandi")
+        buf = ""
+        n_resp = 0
+        try:
+            async for response in self.session.receive():
+                if self._stop.is_set():
+                    return
+                n_resp += 1
+
+                # Server signals
+                if getattr(response, "go_away", None):
+                    log.info(f"[{self.call_id}] Live go_away — session tugaydi")
+                    self._stop.set()
+                    return
+                if getattr(response, "session_resumption_update", None):
+                    continue
+                if getattr(response, "setup_complete", None):
+                    log.info(f"[{self.call_id}] Live setup_complete")
+                    continue
+
+                if n_resp <= 5 or n_resp % 50 == 1:
+                    log.info(f"[{self.call_id}] live resp #{n_resp} data={bool(getattr(response,'data',None))} text={bool(getattr(response,'text',None))} sc={bool(getattr(response,'server_content',None))}")
+                sc = getattr(response, "server_content", None)
+
+                if sc and getattr(sc, "interrupted", False):
+                    self._interrupt()
+                    buf = ""
+                    log.info(f"[{self.call_id}] ⚡ Live interrupt")
+                    continue
+
+                if self.ai_end_requested.is_set():
+                    continue
+
+                # Full audio mode: data → RTP
+                if self.mode == "full" and getattr(response, "data", None):
+                    pcm8 = _pcm24k_to_8k(response.data)
+                    ulaw = audioop.lin2ulaw(pcm8, 2)
+                    try:
+                        self.rtp_out.put_nowait(ulaw)
+                    except asyncio.QueueFull:
+                        try:
+                            self.rtp_out.get_nowait()
+                            self.rtp_out.put_nowait(ulaw)
+                        except asyncio.QueueEmpty:
+                            pass
+
+                # Hybrid: transcript → Yandex TTS
+                if self.mode == "hybrid" and sc:
+                    ot = getattr(sc, "output_transcription", None)
+                    if ot and getattr(ot, "text", None):
+                        buf += ot.text
+                        sentences, buf = _split_sentences(buf)
+                        for s in sentences:
+                            await self._emit_sentence(s)
+                    if getattr(sc, "turn_complete", False) and buf.strip():
+                        tail = buf.strip()
+                        buf = ""
+                        await self._emit_sentence(tail, is_tail=True)
+
+                if getattr(response, "tool_call", None):
+                    if self.mode == "hybrid" and buf.strip():
+                        tail = buf.strip()
+                        buf = ""
+                        await self._emit_sentence(tail, is_tail=True)
+                    await self._handle_tool_call(response.tool_call)
+        except Exception:
+            log.exception(f"[{self.call_id}] Live recv xato")
+            self._stop.set()
+            return
+        log.info(f"[{self.call_id}] _gemini_out tugadi (n_resp={n_resp})")
+
+    async def _emit_sentence(self, text: str, is_tail: bool = False) -> None:
+        if _TOOL_NARRATION_RE.search(text):
+            log.info(f"[{self.call_id}] SKIP (tool narration): {text!r}")
+            return
+        norm = normalize_for_tts(text)
+        tag = "tail" if is_tail else "Bot"
+        log.info(f"[{self.call_id}] {tag}: {text!r}")
+        await self.tts_text_queue.put(norm)
+        if _GOODBYE_RE.search(text):
+            self.bot_goodbye_count += 1
+            if self.bot_goodbye_count >= 2 and not self.ai_end_requested.is_set():
+                log.info(f"[{self.call_id}] ⚠ 2x xayr → majburiy yakun")
+                self.ai_end_requested.set()
+
+    async def _handle_tool_call(self, tool_call) -> None:
+        for fc in tool_call.function_calls:
+            log.info(f"[{self.call_id}] tool_call: {fc.name}({fc.args})")
+            if fc.name == "end_call":
+                try:
+                    await self.session.send_tool_response(
+                        function_responses=[types.FunctionResponse(
+                            id=fc.id, name=fc.name, response={"status": "ending"},
+                        )],
+                    )
+                except Exception as e:
+                    log.warning(f"[{self.call_id}] tool resp xato: {e}")
+                self.ai_end_requested.set()
+
+    def _interrupt(self) -> None:
+        self.tts_gen += 1
+        self.bot_goodbye_count = 0
+        while not self.tts_text_queue.empty():
+            try:
+                self.tts_text_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+        while not self.rtp_out.empty():
+            try:
+                self.rtp_out.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+        self.clear_buf_requested = True
+
+    # ─── tts_worker: text → Yandex stream → ulaw → rtp_out ────
+    async def _tts_worker(self) -> None:
+        while not self._stop.is_set():
+            text = await self.tts_text_queue.get()
+            my_gen = self.tts_gen
+            try:
+                await self._stream_tts_to_rtp(text, my_gen)
+            except Exception:
+                log.exception(f"[{self.call_id}] TTS xato")
+
+    async def _stream_tts_to_rtp(self, text: str, my_gen: int) -> None:
+        import threading
+        loop = self.loop
+        q: asyncio.Queue = asyncio.Queue()
+
+        def producer():
+            try:
+                for chunk in stream_pcm_8k(text):
+                    loop.call_soon_threadsafe(q.put_nowait, chunk)
+            except Exception as e:
+                loop.call_soon_threadsafe(lambda: log.warning(f"TTS producer xato: {e}"))
+            finally:
+                loop.call_soon_threadsafe(q.put_nowait, None)
+
+        threading.Thread(target=producer, daemon=True).start()
+
+        leftover = b''
+        while True:
+            chunk = await q.get()
+            if chunk is None:
+                break
+            if self.tts_gen != my_gen:
+                continue
+            data = leftover + chunk
+            cut = len(data) - (len(data) % 2)
+            leftover = data[cut:]
+            aligned = data[:cut]
+            if not aligned:
+                continue
+            ulaw = audioop.lin2ulaw(aligned, 2)
+            await self.rtp_out.put(ulaw)
+
+    # ─── rtp_out: queue → telefon (50 fps) ────────────────────
+    async def _rtp_out(self) -> None:
+        SILENCE = b'\xff' * FRAME_BYTES
+        buf = bytearray()
+        loop = self.loop
+        while not self._stop.is_set():
+            t0 = loop.time()
+            if self.clear_buf_requested:
+                buf.clear()
+                self.clear_buf_requested = False
+            while True:
+                try:
+                    buf.extend(self.rtp_out.get_nowait())
+                except asyncio.QueueEmpty:
+                    break
+            if len(buf) >= FRAME_BYTES:
+                frame = bytes(buf[:FRAME_BYTES])
+                del buf[:FRAME_BYTES]
+            else:
+                frame = SILENCE
+            self.sip.rtp.send_frame(frame)
+            elapsed = loop.time() - t0
+            sleep_s = FRAME_INTERVAL - elapsed
+            if sleep_s > 0:
+                await asyncio.sleep(sleep_s)
+
+    # ─── sip_watch: BYE detect ────────────────────────────────
+    async def _sip_watch(self) -> None:
+        loop = self.loop
+        while not self._stop.is_set():
+            msg = await loop.run_in_executor(None, self.sip.recv_one, 0.5)
+            if not msg:
+                continue
+            start = msg.get("start", "")
+            if "BYE" in start:
+                log.info(f"[{self.call_id}] BYE — Live qongiroq tugadi")
+                self.sip.respond_200(msg)
+                self._stop.set()
+                self.ai_end_requested.set()
+                return
