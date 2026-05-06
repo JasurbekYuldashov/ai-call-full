@@ -79,7 +79,7 @@ def is_speech(pcm8_20ms: bytes) -> bool:
 # ─── Noise gate — energy-based, bog'liqliksiz ─────────────────────────────────
 # Shovqin fon darajasi odatda -50 dBFS, gap -20..-30 dBFS.
 # Threshold -38 dBFS — ushbu darajadan past signallar silenceshud bo'ladi.
-NOISE_GATE_DBFS = float(os.environ.get('NOISE_GATE_DBFS', '-38'))
+NOISE_GATE_DBFS = float(os.environ.get('NOISE_GATE_DBFS', '-32'))
 _GATE_THRESHOLD = 32768.0 * (10 ** (NOISE_GATE_DBFS / 20.0))
 _HANGOVER_FRAMES = int(os.environ.get('NOISE_GATE_HANGOVER', '8'))  # 20ms × 8 = 160ms
 

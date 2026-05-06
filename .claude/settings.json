@@ -53,7 +53,10 @@
       "Bash(.venv/bin/python -c \"import ast; ast.parse\\(open\\('app/ai/bridge_live.py'\\).read\\(\\)\\); print\\('OK'\\)\")",
       "Bash(.venv/bin/python -c \"from google.genai import types; print\\(hasattr\\(types, 'SessionResumptionConfig'\\)\\)\")",
       "Bash(.venv/bin/python -c \"import ast; [ast.parse\\(open\\(f\\).read\\(\\)\\) for f in ['app/models/app_setting.py','app/core/app_settings.py','app/api/v1/admin.py','app/ai/tts/__init__.py','alembic/versions/0003_app_settings.py']]; print\\('OK'\\)\")",
-      "Bash(.venv/bin/python -c \"import ast; [ast.parse\\(open\\(f\\).read\\(\\)\\) for f in ['app/ai/runner.py','app/ai/bridge_v2.py','app/ai/bridge_live.py','app/ai/tts/__init__.py']]; print\\('OK'\\)\")"
+      "Bash(.venv/bin/python -c \"import ast; [ast.parse\\(open\\(f\\).read\\(\\)\\) for f in ['app/ai/runner.py','app/ai/bridge_v2.py','app/ai/bridge_live.py','app/ai/tts/__init__.py']]; print\\('OK'\\)\")",
+      "Bash(python3 -c \"from google.genai import types; print\\(hasattr\\(types, 'RealtimeInputConfig'\\), hasattr\\(types, 'AutomaticActivityDetection'\\), hasattr\\(types, 'StartSensitivity'\\), hasattr\\(types, 'EndSensitivity'\\)\\)\")",
+      "Bash(python3 -c \"from google.genai import types; print\\([x for x in dir\\(types.StartSensitivity\\) if not x.startswith\\('_'\\)]\\); print\\([x for x in dir\\(types.EndSensitivity\\) if not x.startswith\\('_'\\)]\\)\")",
+      "Bash(python3 -c \"import ast; ast.parse\\(open\\('/home/jasurbek/Desktop/ai-call-full/backend/app/ai/bridge_live.py'\\).read\\(\\)\\); ast.parse\\(open\\('/home/jasurbek/Desktop/ai-call-full/backend/app/ai/audio.py'\\).read\\(\\)\\); print\\('OK'\\)\")"
     ],
     "additionalDirectories": [
       "/home/jasurbek/Desktop/ai call",

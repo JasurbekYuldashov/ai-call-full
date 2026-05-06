@@ -31,7 +31,8 @@ TTS_TEXT_QUEUE_MAX = 16
 FRAME_INTERVAL     = 0.020
 
 # Mikrofon signali past kelganda gain (audioop.mul). 1.0 = no boost.
-LIVE_INPUT_GAIN = float(os.environ.get('LIVE_INPUT_GAIN', '6.0'))
+# Default 3.0 — 6x baland fon ovozlarni ham VAD threshold-dan o'tkazib yuborardi.
+LIVE_INPUT_GAIN = float(os.environ.get('LIVE_INPUT_GAIN', '3.0'))
 
 _SENT_RE  = re.compile(r'[^.!?…\n]*[.!?…\n]+')
 _MIN_SENT = 8
@@ -122,8 +123,9 @@ class BridgeLive:
         self._reconnect_requested = False
 
     def _build_config(self) -> types.LiveConnectConfig:
-        # Asl bridge.py konfiguratsiyasi — minimal, default VAD. Hech qanday
-        # qo'shimcha realtime_input_config qo'shmaymiz (server-VAD o'zi to'g'ri).
+        # VAD sensitivity past — orqa fondagi ovozlardan interrupt kelmasin uchun.
+        # prefix_padding_ms (300) + silence_duration_ms (800): qisqa fon ovoz
+        # (yo'tal, boshqa odamning bir-ikki so'zi) speech deb hisoblanmaydi.
         cfg_kwargs: dict = {
             "response_modalities": ["AUDIO"],
             "system_instruction": types.Content(
@@ -131,6 +133,14 @@ class BridgeLive:
             ),
             "output_audio_transcription": types.AudioTranscriptionConfig(),
             "tools": [END_CALL_TOOL],
+            "realtime_input_config": types.RealtimeInputConfig(
+                automatic_activity_detection=types.AutomaticActivityDetection(
+                    start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_LOW,
+                    end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_LOW,
+                    prefix_padding_ms=int(os.environ.get('LIVE_VAD_PREFIX_MS', '300')),
+                    silence_duration_ms=int(os.environ.get('LIVE_VAD_SILENCE_MS', '800')),
+                ),
+            ),
             # Session resumption — go_away kelganda yangi session-ga handle bilan ulanamiz.
             "session_resumption": types.SessionResumptionConfig(handle=self._resume_handle),
         }
@@ -170,13 +180,10 @@ class BridgeLive:
                         )
 
                         # Greeting faqat birinchi session-da (resume bo'lsa kontekst saqlangan).
-                        # Asl bridge.py pattern: hybrid'da Yandex cached greeting darhol RTP-ga
-                        # (0ms TTFB), keyin ikkala mode'da ham send_realtime_input(text='Boshlang')
-                        # bilan Gemini-ni javob berishga undaymiz.
+                        # Live API role="model" client-dan qabul qilmaydi (1008). Shuning uchun
+                        # hybrid'da Yandex pre-greeting o'chirilgan — Gemini transcript orqali
+                        # bir marta salomlashadi, Yandex sintez qiladi.
                         if first_session:
-                            if self.mode == "hybrid":
-                                greeting = (self.student_context.get("greeting") or "Assalomu alaykum!").strip()
-                                await self.tts_text_queue.put(normalize_for_tts(greeting))
                             try:
                                 await session.send_realtime_input(text="Boshlang")
                                 log.info(f"[{self.call_id}] Greeting trigger yuborildi")
