@@ -18,6 +18,13 @@ configure_logging()
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await ws_manager.startup()
+    # Resemblyzer encoder + JIT warm-up — birinchi qo'ng'iroqdagi 5-10s lag-ni oldini oladi
+    try:
+        import asyncio
+        from app.ai.speaker_verify import _get_encoder
+        await asyncio.get_event_loop().run_in_executor(None, _get_encoder)
+    except Exception:
+        pass
     try:
         yield
     finally:

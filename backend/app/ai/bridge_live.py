@@ -17,6 +17,7 @@ from google.genai import types
 from .audio import FRAME_BYTES, NoiseGate, decode_g711, upsample_8k_to_16k
 from .phonetics import normalize_for_tts
 from .sip import SIPAgent
+from .speaker_verify import SpeakerGate
 from .tts import stream_pcm_8k
 
 log = logging.getLogger('sip')
@@ -219,12 +220,16 @@ class BridgeLive:
 
     # ─── rtp_in: telefon → Gemini (16kHz) ────────────────────
     async def _rtp_in(self) -> None:
-        # Asl bridge.py pattern: NoiseGate atrof shovqinni kesadi (silence yuboradi),
-        # Gemini Live VAD aniq detect qiladi. NoiseGate-siz shovqin Live-ni chalg'itadi.
+        # NoiseGate: energy-based shovqin gate (silence yuboradi).
+        # SpeakerGate: caller ovozini enroll qiladi va boshqa odam ovozlarini
+        # silence bilan almashtiradi → Gemini Live VAD interrupt-ni faqat
+        # asosiy callerga reaksiya qiladi.
         loop = self.loop
         n = 0
         n_gated = 0
+        n_speaker_gated = 0
         gate = NoiseGate()
+        sgate = SpeakerGate(call_id=self.call_id)
         while not self._stop.is_set() and not self._session_stop.is_set():
             pt, payload = await loop.run_in_executor(None, self.sip.rtp.recv)
             if not payload or pt < 0:
@@ -249,8 +254,15 @@ class BridgeLive:
                 n_gated += 1
             pcm8 = gated
             pcm16 = await loop.run_in_executor(None, upsample_8k_to_16k, pcm8)
+            pcm16_after = await sgate.process(pcm16)
+            if pcm16_after is not pcm16:
+                n_speaker_gated += 1
+            pcm16 = pcm16_after
             if n == 1 or n % 200 == 0:
-                log.info(f"[{self.call_id}] rtp_in #{n} rms={raw_rms:.0f} (gain={LIVE_INPUT_GAIN}x) gated={n_gated}/{n}")
+                log.info(
+                    f"[{self.call_id}] rtp_in #{n} rms={raw_rms:.0f} (gain={LIVE_INPUT_GAIN}x) "
+                    f"gated={n_gated}/{n} spk_gated={n_speaker_gated}/{n} enrolled={sgate.enrolled is not None}"
+                )
             try:
                 await self.session.send_realtime_input(
                     audio=types.Blob(data=pcm16, mime_type="audio/pcm;rate=16000"),

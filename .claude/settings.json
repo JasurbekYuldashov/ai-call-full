@@ -56,7 +56,13 @@
       "Bash(.venv/bin/python -c \"import ast; [ast.parse\\(open\\(f\\).read\\(\\)\\) for f in ['app/ai/runner.py','app/ai/bridge_v2.py','app/ai/bridge_live.py','app/ai/tts/__init__.py']]; print\\('OK'\\)\")",
       "Bash(python3 -c \"from google.genai import types; print\\(hasattr\\(types, 'RealtimeInputConfig'\\), hasattr\\(types, 'AutomaticActivityDetection'\\), hasattr\\(types, 'StartSensitivity'\\), hasattr\\(types, 'EndSensitivity'\\)\\)\")",
       "Bash(python3 -c \"from google.genai import types; print\\([x for x in dir\\(types.StartSensitivity\\) if not x.startswith\\('_'\\)]\\); print\\([x for x in dir\\(types.EndSensitivity\\) if not x.startswith\\('_'\\)]\\)\")",
-      "Bash(python3 -c \"import ast; ast.parse\\(open\\('/home/jasurbek/Desktop/ai-call-full/backend/app/ai/bridge_live.py'\\).read\\(\\)\\); ast.parse\\(open\\('/home/jasurbek/Desktop/ai-call-full/backend/app/ai/audio.py'\\).read\\(\\)\\); print\\('OK'\\)\")"
+      "Bash(python3 -c \"import ast; ast.parse\\(open\\('/home/jasurbek/Desktop/ai-call-full/backend/app/ai/bridge_live.py'\\).read\\(\\)\\); ast.parse\\(open\\('/home/jasurbek/Desktop/ai-call-full/backend/app/ai/audio.py'\\).read\\(\\)\\); print\\('OK'\\)\")",
+      "Bash(python3 -c \"import resemblyzer; print\\(resemblyzer.__version__ if hasattr\\(resemblyzer, '__version__'\\) else 'installed'\\)\")",
+      "Bash(pip install *)",
+      "Bash(python3 -c \"from resemblyzer import VoiceEncoder, preprocess_wav; import numpy as np; enc = VoiceEncoder\\(verbose=False\\); wav = np.random.randn\\(16000*3\\).astype\\(np.float32\\) * 0.1; emb = enc.embed_utterance\\(wav\\); print\\('emb shape:', emb.shape, 'norm:', float\\(np.linalg.norm\\(emb\\)\\)\\)\")",
+      "Bash(python3 -c ' *)",
+      "Bash(xxd)",
+      "Bash(python3)"
     ],
     "additionalDirectories": [
       "/home/jasurbek/Desktop/ai call",
