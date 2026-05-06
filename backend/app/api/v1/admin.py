@@ -6,8 +6,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy import func, select
 
+from app.core.app_settings import reload_settings
 from app.core.deps import DbSession, require_super_admin
 from app.models import (
+    AppSetting,
     AuditLog,
     Call,
     ErrorLog,
@@ -93,6 +95,18 @@ class OrgStatusUpdate(BaseModel):
 
 class UserStatusUpdate(BaseModel):
     is_active: bool
+
+
+class AppSettingsRead(BaseModel):
+    yandex_tts_voice: str
+    yandex_tts_role: str
+    yandex_tts_speed: float
+
+
+class AppSettingsUpdate(BaseModel):
+    yandex_tts_voice: str | None = None
+    yandex_tts_role: str | None = None
+    yandex_tts_speed: float | None = None
 
 
 @router.get("/stats", response_model=AdminStats)
@@ -270,6 +284,45 @@ async def list_errors(
     return Page(
         items=[ErrorLogRead.model_validate(e) for e in rows],
         total=total, page=page, page_size=page_size,
+    )
+
+
+async def _get_or_create_settings(db) -> AppSetting:
+    s = await db.get(AppSetting, 1)
+    if not s:
+        s = AppSetting(id=1, yandex_tts_voice="yulduz", yandex_tts_role="friendly", yandex_tts_speed=1.3)
+        db.add(s)
+        await db.flush()
+    return s
+
+
+@router.get("/settings", response_model=AppSettingsRead)
+async def get_app_settings(db: DbSession) -> AppSettingsRead:
+    s = await _get_or_create_settings(db)
+    return AppSettingsRead(
+        yandex_tts_voice=s.yandex_tts_voice,
+        yandex_tts_role=s.yandex_tts_role,
+        yandex_tts_speed=s.yandex_tts_speed,
+    )
+
+
+@router.patch("/settings", response_model=AppSettingsRead)
+async def update_app_settings(payload: AppSettingsUpdate, db: DbSession) -> AppSettingsRead:
+    s = await _get_or_create_settings(db)
+    if payload.yandex_tts_voice is not None:
+        s.yandex_tts_voice = payload.yandex_tts_voice
+    if payload.yandex_tts_role is not None:
+        s.yandex_tts_role = payload.yandex_tts_role
+    if payload.yandex_tts_speed is not None:
+        if not (0.1 <= payload.yandex_tts_speed <= 3.0):
+            raise HTTPException(400, "speed 0.1..3.0 oraliqda bo'lsin")
+        s.yandex_tts_speed = payload.yandex_tts_speed
+    await db.flush()
+    reload_settings()  # in-process cache-ni darhol invalidate qil
+    return AppSettingsRead(
+        yandex_tts_voice=s.yandex_tts_voice,
+        yandex_tts_role=s.yandex_tts_role,
+        yandex_tts_speed=s.yandex_tts_speed,
     )
 
 

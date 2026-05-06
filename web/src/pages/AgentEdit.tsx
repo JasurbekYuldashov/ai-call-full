@@ -12,6 +12,12 @@ import api from "@/lib/api";
 
 type PipelineMode = "classic" | "live_hybrid" | "live_full_audio";
 
+type TtsConfig = {
+  voice?: string;
+  role?: string;
+  speed?: number;
+};
+
 type Agent = {
   id: number;
   name: string;
@@ -24,7 +30,11 @@ type Agent = {
   pipeline_mode: PipelineMode;
   live_model: string | null;
   live_voice: string | null;
+  tts_config: TtsConfig;
 };
+
+const YANDEX_VOICES = ["yulduz", "nigora", "lera", "alena", "filipp", "ermil"];
+const YANDEX_ROLES = ["neutral", "friendly", "good", "strict", "evil"];
 
 const PIPELINE_OPTIONS: { value: PipelineMode; label: string; desc: string; latency: string; cost: string }[] = [
   {
@@ -91,6 +101,10 @@ export function AgentEditPage() {
   if (!data) return <div className="text-sm text-muted-foreground">Yuklanmoqda…</div>;
 
   const upd = <K extends keyof Agent>(k: K, v: Agent[K]) => setForm((f) => ({ ...f, [k]: v }));
+
+  const tts = (form.tts_config ?? {}) as TtsConfig;
+  const updTts = (k: keyof TtsConfig, v: any) =>
+    setForm((f) => ({ ...f, tts_config: { ...(f.tts_config ?? {}), [k]: v } }));
 
   return (
     <div className="space-y-4">
@@ -246,6 +260,82 @@ export function AgentEditPage() {
                 )}
               </div>
             )}
+          </CardContent>
+        </Card>
+
+        <Card className="md:col-span-3">
+          <CardHeader>
+            <CardTitle>Yandex TTS (ovoz va tezlik)</CardTitle>
+            <p className="text-sm text-muted-foreground">
+              Bu agent uchun Yandex SpeechKit sozlamalari. Bo'sh qoldirilsa, global default ishlatiladi.
+              Classic va Live Hybrid mode'larda qo'llaniladi.
+            </p>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="space-y-2">
+                <Label>Voice (ovoz)</Label>
+                <select
+                  className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+                  value={tts.voice ?? ""}
+                  onChange={(e) => updTts("voice", e.target.value || undefined)}
+                >
+                  <option value="">— global default —</option>
+                  {YANDEX_VOICES.map((v) => <option key={v} value={v}>{v}</option>)}
+                </select>
+              </div>
+              <div className="space-y-2">
+                <Label>Role / Emotion</Label>
+                <select
+                  className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+                  value={tts.role ?? ""}
+                  onChange={(e) => updTts("role", e.target.value || undefined)}
+                >
+                  <option value="">— global default —</option>
+                  {YANDEX_ROLES.map((r) => <option key={r} value={r}>{r}</option>)}
+                </select>
+              </div>
+            </div>
+            <div className="space-y-2">
+              <Label>
+                Tezlik (Speed):{" "}
+                <span className="font-mono font-bold">
+                  {tts.speed != null ? `${tts.speed.toFixed(2)}x` : "global default"}
+                </span>
+              </Label>
+              <input
+                type="range"
+                min={0.5}
+                max={2.5}
+                step={0.05}
+                value={tts.speed ?? 1.3}
+                onChange={(e) => updTts("speed", parseFloat(e.target.value))}
+                className="w-full"
+              />
+              <div className="flex items-center gap-2">
+                <Input
+                  type="number"
+                  min={0.1}
+                  max={3.0}
+                  step={0.1}
+                  value={tts.speed ?? ""}
+                  placeholder="bo'sh = global"
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    updTts("speed", v === "" ? undefined : parseFloat(v));
+                  }}
+                  className="w-32"
+                />
+                {tts.speed != null && (
+                  <Button variant="ghost" size="sm" onClick={() => updTts("speed", undefined)}>
+                    Reset (global)
+                  </Button>
+                )}
+                <span className="text-xs text-muted-foreground">
+                  Tavsiya: 1.0 normal, 1.3 tezroq (default), 1.5+ juda tez
+                </span>
+              </div>
+            </div>
           </CardContent>
         </Card>
       </div>

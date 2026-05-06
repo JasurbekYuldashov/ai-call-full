@@ -38,6 +38,7 @@ import { AdminAuditPage } from "@/pages/admin/AdminAudit";
 import { AdminErrorsPage } from "@/pages/admin/AdminErrors";
 import { AdminLayout } from "@/pages/admin/AdminLayout";
 import { AdminOrgsPage } from "@/pages/admin/AdminOrgs";
+import { AdminSettingsPage } from "@/pages/admin/AdminSettings";
 import { AdminStatsPage } from "@/pages/admin/AdminStats";
 import { AdminUsersPage } from "@/pages/admin/AdminUsers";
 import { applyTheme, useThemeStore } from "@/stores/theme";
@@ -93,6 +94,7 @@ export default function App() {
               <Route path="orgs" element={<AdminOrgsPage />} />
               <Route path="errors" element={<AdminErrorsPage />} />
               <Route path="audit" element={<AdminAuditPage />} />
+              <Route path="settings" element={<AdminSettingsPage />} />
             </Route>
           </Route>
 

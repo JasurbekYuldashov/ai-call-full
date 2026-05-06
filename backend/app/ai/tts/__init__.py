@@ -33,24 +33,54 @@ OUT_CHUNK = 1024
 # ══════════════════════════════════════════════════════════════
 # Sintez (cached)
 # ══════════════════════════════════════════════════════════════
-def stream_pcm_8k(text: str, voice: str = VOICE) -> Iterator[bytes]:
-    """text → PCM 16-bit 8kHz chunklar. Cache hit yoki Yandex synth."""
-    pcm = _get_or_synth(text, voice)
+def stream_pcm_8k(
+    text: str,
+    voice: str | None = None,
+    *,
+    agent_tts: dict | None = None,
+) -> Iterator[bytes]:
+    """text → PCM 16-bit 8kHz chunklar. Cache hit yoki Yandex synth.
+
+    Prioritet: agent.tts_config (per-agent override) → DB global settings → env.
+    """
+    pcm = _get_or_synth(text, voice, agent_tts=agent_tts)
     for i in range(0, len(pcm), OUT_CHUNK):
         yield pcm[i:i + OUT_CHUNK]
 
 
-def _get_or_synth(text: str, voice: str) -> bytes:
+def _resolve_settings(agent_tts: dict | None) -> tuple[str, str, float]:
+    """Per-agent override → DB → env."""
+    try:
+        from app.core.app_settings import get_yandex_tts_settings
+        s = get_yandex_tts_settings()
+        voice, role, speed = s.voice, s.role, s.speed
+    except Exception:
+        voice, role, speed = _yandex.VOICE, _yandex.ROLE, _yandex.SPEED
+    if agent_tts:
+        if agent_tts.get("voice"):
+            voice = agent_tts["voice"]
+        if agent_tts.get("role"):
+            role = agent_tts["role"]
+        if agent_tts.get("speed") is not None:
+            try:
+                speed = float(agent_tts["speed"])
+            except (TypeError, ValueError):
+                pass
+    return voice, role, speed
+
+
+def _get_or_synth(text: str, voice: str | None = None, *, agent_tts: dict | None = None) -> bytes:
+    db_voice, role, speed = _resolve_settings(agent_tts)
+    voice = voice or db_voice
     cache = get_cache()
-    pcm = cache.get(text, voice, _yandex.ROLE, _yandex.SPEED)
+    pcm = cache.get(text, voice, role, speed)
     if pcm is not None:
         log.debug(f"TTS cache HIT  ({len(pcm)}B, '{text[:40]}...')")
         return pcm
-    pcm = _yandex.synthesize(text, voice=voice,
-                              role=_yandex.ROLE, speed=_yandex.SPEED)
+    pcm = _yandex.synthesize(text, voice=voice, role=role, speed=speed)
     if pcm:
-        cache.put(text, voice, _yandex.ROLE, _yandex.SPEED, pcm)
-        log.debug(f"TTS cache MISS → synth + saved ({len(pcm)}B)")
+        cache.put(text, voice, role, speed, pcm)
+        log.debug(f"TTS cache MISS → synth + saved ({len(pcm)}B voice={voice} speed={speed})")
     return pcm
 
 

@@ -161,11 +161,13 @@ class BridgeV2:
         student_context: dict | None = None,
         call_id: str = '',
         system_prompt: str | None = None,
+        tts_config: dict | None = None,
     ):
         self.agent = agent
         self.student_context = student_context or {}
         self.call_id = call_id
         self._custom_system_prompt = (system_prompt or '').strip() or None
+        self.tts_config = tts_config or {}
 
         # Queues
         self.rtp_out: asyncio.Queue[bytes] = asyncio.Queue(maxsize=RTP_OUT_QUEUE_MAX)
@@ -504,9 +506,10 @@ class BridgeV2:
         if _END_CALL_RE.search(norm):
             return
 
+        agent_tts = self.tts_config
         def producer():
             try:
-                for chunk in stream_pcm_8k(norm):
+                for chunk in stream_pcm_8k(norm, agent_tts=agent_tts):
                     if self._interrupt_flag:
                         break
                     self.loop.call_soon_threadsafe(self._push_tts_chunk, chunk)

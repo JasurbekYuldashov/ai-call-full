@@ -1,6 +1,7 @@
 """SQLAlchemy modellar — Alembic autogenerate uchun import qilinadi."""
 from .agent import Agent, PipelineMode
 from .api_key import ApiKey
+from .app_setting import AppSetting
 from .audit_log import AuditLog
 from .base import TimestampMixin
 from .call import Call, CallEvent, CallStatus
@@ -19,6 +20,7 @@ from .webhook import Webhook, WebhookDelivery, WebhookEvent
 __all__ = [
     "Agent",
     "ApiKey",
+    "AppSetting",
     "AuditLog",
     "Call",
     "CallEvent",

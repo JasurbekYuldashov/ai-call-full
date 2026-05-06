@@ -95,6 +95,7 @@ class BridgeLive:
         system_prompt: str | None = None,
         live_model: str | None = None,
         live_voice: str | None = None,
+        tts_config: dict | None = None,
     ):
         if not GEMINI_KEY:
             raise RuntimeError("GEMINI_API_KEY .env da yoq")
@@ -105,6 +106,7 @@ class BridgeLive:
         self.model = live_model or GEMINI_LIVE_MODEL
         self.voice = live_voice or "Zephyr"
         self.student_context = student_context or {}
+        self.tts_config = tts_config or {}
 
         self.rtp_out: asyncio.Queue[bytes] = asyncio.Queue(maxsize=RTP_OUT_QUEUE_MAX)
         self.tts_text_queue: asyncio.Queue[str] = asyncio.Queue(maxsize=TTS_TEXT_QUEUE_MAX)
@@ -410,9 +412,10 @@ class BridgeLive:
         loop = self.loop
         q: asyncio.Queue = asyncio.Queue()
 
+        agent_tts = self.tts_config
         def producer():
             try:
-                for chunk in stream_pcm_8k(text):
+                for chunk in stream_pcm_8k(text, agent_tts=agent_tts):
                     loop.call_soon_threadsafe(q.put_nowait, chunk)
             except Exception as e:
                 loop.call_soon_threadsafe(lambda: log.warning(f"TTS producer xato: {e}"))

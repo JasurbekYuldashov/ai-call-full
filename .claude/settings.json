@@ -51,7 +51,9 @@
       "Bash(.venv/bin/python -c \"from google.genai import types; help\\(types.LiveSendRealtimeInputParameters\\)\")",
       "Bash(timeout 25 .venv/bin/python /tmp/test_live.py)",
       "Bash(.venv/bin/python -c \"import ast; ast.parse\\(open\\('app/ai/bridge_live.py'\\).read\\(\\)\\); print\\('OK'\\)\")",
-      "Bash(.venv/bin/python -c \"from google.genai import types; print\\(hasattr\\(types, 'SessionResumptionConfig'\\)\\)\")"
+      "Bash(.venv/bin/python -c \"from google.genai import types; print\\(hasattr\\(types, 'SessionResumptionConfig'\\)\\)\")",
+      "Bash(.venv/bin/python -c \"import ast; [ast.parse\\(open\\(f\\).read\\(\\)\\) for f in ['app/models/app_setting.py','app/core/app_settings.py','app/api/v1/admin.py','app/ai/tts/__init__.py','alembic/versions/0003_app_settings.py']]; print\\('OK'\\)\")",
+      "Bash(.venv/bin/python -c \"import ast; [ast.parse\\(open\\(f\\).read\\(\\)\\) for f in ['app/ai/runner.py','app/ai/bridge_v2.py','app/ai/bridge_live.py','app/ai/tts/__init__.py']]; print\\('OK'\\)\")"
     ],
     "additionalDirectories": [
       "/home/jasurbek/Desktop/ai call",

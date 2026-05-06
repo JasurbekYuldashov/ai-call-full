@@ -85,6 +85,7 @@ class CallRunner:
 
                 # Pipeline mode tanlash
                 mode = (agent.pipeline_mode or "classic").lower()
+                tts_cfg = agent.tts_config or {}
                 if mode == "live_hybrid":
                     bridge = BridgeLive(
                         sip_agent,
@@ -94,6 +95,7 @@ class CallRunner:
                         system_prompt=agent.system_prompt or None,
                         live_model=agent.live_model,
                         live_voice=agent.live_voice,
+                        tts_config=tts_cfg,
                     )
                 elif mode == "live_full_audio":
                     bridge = BridgeLive(
@@ -104,6 +106,7 @@ class CallRunner:
                         system_prompt=agent.system_prompt or None,
                         live_model=agent.live_model,
                         live_voice=agent.live_voice,
+                        tts_config=tts_cfg,
                     )
                 else:
                     bridge = Bridge(
@@ -111,6 +114,7 @@ class CallRunner:
                         student_context=call.context or {},
                         call_id=call.external_id,
                         system_prompt=agent.system_prompt or None,
+                        tts_config=tts_cfg,
                     )
                 log.info("Call %d pipeline=%s", self.call_id, mode)
                 await bridge.run()

@@ -1,4 +1,4 @@
-import { AlertTriangle, Building2, FileText, LayoutDashboard, Users } from "lucide-react";
+import { AlertTriangle, Building2, FileText, LayoutDashboard, Settings, Users } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, NavLink, Outlet } from "react-router-dom";
 
@@ -11,6 +11,7 @@ const items = [
   { to: "/admin/orgs", label: "Organizations", icon: Building2 },
   { to: "/admin/errors", label: "Errors", icon: AlertTriangle },
   { to: "/admin/audit", label: "Audit", icon: FileText },
+  { to: "/admin/settings", label: "Settings", icon: Settings },
 ];
 
 export function AdminLayout() {
